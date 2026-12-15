@@ -4,10 +4,10 @@
 //   both are shared by every space. It runs in a process of its own (kokoro-worker.mjs), on Node.
 // - mac: macOS's own `say`, with no download, which sounds flatter. Used when natural voices are off, or can't be
 //   installed (no npm, as in the packaged app on a computer without Node.js).
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import type { ExtensionHost } from '@kothar/extension-api'
+import { KOKORO_WORKER_SOURCE } from './kokoro-worker-source.ts'
 import type { Host } from './script.ts'
 
 export type SpeakJob = { text: string; host: Host; out: string }
@@ -36,7 +36,6 @@ const MAC_VOICES: Record<Host, string[]> = {
   B: ['Evan (Premium)', 'Evan (Enhanced)', 'Tom (Enhanced)', 'Daniel (Enhanced)', 'Evan', 'Daniel', 'Tom', 'Fred'],
 }
 
-const WORKER = fileURLToPath(new URL('./kokoro-worker.mjs', import.meta.url))
 const MINUTE = 60_000
 
 /** The voices on this computer, kept under dir (the extension's own folder, shared by every space). */
@@ -92,7 +91,7 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
       if (signal.aborted) throw new Error('Stopped')
       // A fresh copy beside kokoro-js, so it imports the installed packages.
       const worker = join(kokoroDir, 'worker.mjs')
-      copyFileSync(WORKER, worker)
+      writeFileSync(worker, KOKORO_WORKER_SOURCE)
       const jobFile = join(kokoroDir, `job-${host.now().getTime()}.json`)
       const lines = jobs.map((j) => ({ text: j.text, voice: KOKORO_VOICES[j.host], out: j.out }))
       writeFileSync(jobFile, JSON.stringify({ cacheDir: join(kokoroDir, 'models'), model: KOKORO_MODEL, dtype: KOKORO_DTYPE, lines }))

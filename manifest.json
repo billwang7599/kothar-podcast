@@ -1,0 +1,9 @@
+{
+  "id": "podcast",
+  "name": "Podcast",
+  "version": "1.0.0",
+  "author": "Kothar",
+  "description": "Turns a research report into a short podcast of two hosts talking it through, made on this computer: your engine writes the script and a voice on your Mac reads it.",
+  "api": 1,
+  "uses": ["events","files","instructions","panels","run","settings"]
+}

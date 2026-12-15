@@ -2,15 +2,14 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import type { ExtensionHost, ExtensionView } from '@kothar/extension-api'
+import type { Extension, ExtensionHost, ExtensionView } from '@kothar/extension-api'
 import { createFakeAdapter } from '@kothar/core/fake'
 import { startCore } from '@kothar/core/main'
 import { SUMMARY_MODELS, type ClientMessage, type CoreMessage } from '@kothar/core/shared'
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
-import { createDeepResearchExtension } from '../deep-research/index.ts'
-import { button, nodeOf, nodes, seedRun, texts } from '../deep-research/test-core.ts'
-import home from '../home/index.ts'
+import home from './test-home.ts'
+import { button, nodeOf, nodes, texts } from './test-views.ts'
 import { writeWav } from './audio.ts'
 import { createPodcastExtension, type Episode, type PodcastApi } from './index.ts'
 import { HOSTS } from './script.ts'
@@ -56,6 +55,16 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
   const voices: Voices = { natural: fakeVoice('natural', said, options.natural), mac: fakeVoice('mac', said) }
   let host: ExtensionHost | undefined
   const podcast = createPodcastExtension({ voices: () => voices, encode: async () => 'wav' })
+  // Another extension that makes podcasts through the 'podcast' capability, as Research does with a report.
+  let readerHost: ExtensionHost | undefined
+  const reader: Extension = {
+    id: 'reader',
+    name: 'Reader',
+    description: 'Makes podcasts of what it reads.',
+    enabledByDefault: true,
+    optionalDependencies: ['podcast'],
+    onStart: ({ host }) => void (readerHost = host),
+  }
   const onStart = podcast.onStart!
   podcast.onStart = (context) => {
     host = context.host
@@ -74,7 +83,7 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
       return options.reply ?? '```json\n' + JSON.stringify(SCRIPT) + '\n```'
     },
   } as typeof fake
-  const kothar = await startCore({ env, adapters: [adapter], extensions: [podcast, createDeepResearchExtension(), home], machine: sandboxingMachine })
+  const kothar = await startCore({ env, adapters: [adapter], extensions: [podcast, reader, home], machine: sandboxingMachine })
   cleanups.push(async () => {
     await kothar.close(true)
     rmSync(garage, { recursive: true, force: true })
@@ -114,7 +123,7 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
     return shown.view
   }
   const log = () => host!.read(space)
-  return { garage, space, said, prompts, api, episode, card, panel, drawn, handle, log, host: () => host!, kothar }
+  return { garage, space, reader: () => readerHost!, said, prompts, api, episode, card, panel, drawn, handle, log, host: () => host!, kothar }
 }
 
 const REPORT = '# Heat pumps\n\nIn mild climates they cut heating bills by about half.'
@@ -215,22 +224,15 @@ it('refuses an empty source', async () => {
   expect(() => t.api().make({ chatId: t.space, title: 'Nothing', text: '  ' })).toThrow('nothing to make a podcast of')
 })
 
-it('puts Make podcast on a Research report while Podcast is on, and makes the episode in the run’s space', async () => {
+it('makes an episode for another extension through the podcast capability, as Research does, and only while on', async () => {
   const t = await start()
-  seedRun(t.garage, { id: 'heat', spaceId: t.space, question: 'Are heat pumps worth it?', phase: 'done', startedAt: '2026-12-01T10:00:00.000Z', report: true })
-  const popup = await t.panel('deep-research', 'history', { name: 'read', value: { space: t.space, run: 'heat' } })
-  expect(button(popup, 'Make podcast')).toBeDefined()
-
-  await t.panel('deep-research', 'history', { name: 'podcast', value: 'heat' })
-  const note = t.log().findLast((e) => e.type === 'extension.note' && e.view?.id === 'episode')
-  expect(note?.type === 'extension.note' && note.view).toBeTruthy()
-  const key = note?.type === 'extension.note' ? note.view!.key : ''
-  await until(() => t.episode(key).phase === 'ready')
-  expect(t.episode(key)).toMatchObject({ title: 'Are heat pumps worth it?', source: { kind: 'research', ref: 'heat' } })
+  const maker = t.reader().use<PodcastApi>('podcast')!
+  const { id } = maker.make({ chatId: t.space, title: 'Are heat pumps worth it?', text: '# Heat pumps\n\nThe answer.', source: { kind: 'research', ref: 'heat' } })
+  await until(() => t.episode(id).phase === 'ready')
+  expect(t.episode(id)).toMatchObject({ title: 'Are heat pumps worth it?', source: { kind: 'research', ref: 'heat' } })
   expect(t.prompts.at(-1)).toContain('The answer.')
 
   t.handle({ type: 'extension.setEnabled', extensionId: 'podcast', enabled: false })
   await until(() => !t.host().extensionEnabled('podcast'))
-  const without = await t.panel('deep-research', 'history', { name: 'read', value: { space: t.space, run: 'heat' } })
-  expect(button(without, 'Make podcast')).toBeUndefined()
+  expect(t.reader().use('podcast')).toBeUndefined()
 })
