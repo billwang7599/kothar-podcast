@@ -2,7 +2,7 @@
 // scripts/kothar.mjs): manifest.json is valid, main.mjs is one self-contained ES module under 5 MB whose default export is
 // the extension the manifest names, and it does nothing its manifest's "uses" doesn't list, whether through an
 // Extension field, a host call or Node's own APIs. Run after npm run build.
-import { readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { requireKothar } from './kothar.mjs'
@@ -43,8 +43,31 @@ const extension = (await import(pathToFileURL('main.mjs').href)).default
 if (!extension || typeof extension !== 'object') fail('main.mjs has no default export')
 if (extension.id !== manifest.id) fail(`the extension's id "${extension.id}" isn't manifest.json's "${manifest.id}"`)
 
-// Host calls, read from the text: every host.<call> main.mjs makes must be free or listed.
-const calls = [...new Set([...source.matchAll(/\bhost\??\.(\w+)/g)].map((m) => m[1]))]
+// Host calls, read from the text: every one main.mjs makes must be free or listed. The code rarely calls the host by
+// that name alone (const h = context.host, spaceOf(context.host, id), { host: h }), so this reads the TypeScript source
+// too, where a host is typed ExtensionHost, as well as Kothar's own reading of main.mjs when its source has one.
+const sourceFiles = (dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory()) return sourceFiles(path)
+    return /\.tsx?$/.test(entry.name) && !/\.test\.tsx?$|^test-/.test(entry.name) ? [path] : []
+  })
+const typedHostCalls = (text) => {
+  const names = new Set(['host'])
+  for (const m of text.matchAll(/\b([\w$]+)\s*\??\s*:\s*(?:Readonly<)?ExtensionHost\b/g)) names.add(m[1])
+  for (const m of text.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*[\w$.?]*\.host\b(?!\s*\??[.(\[])/g)) names.add(m[1])
+  for (const m of text.matchAll(/\bhost\s*:\s*([\w$]+)\b(?!\s*\??[.(\[])/g)) names.add(m[1])
+  const list = [...names].map((name) => name.replace(/\$/g, '\\$')).join('|')
+  return [...text.matchAll(new RegExp(`(?:(?<![\\w$.])(?:${list})|\\.host)\\s*\\??\\.\\s*(\\w+)`, 'g'))].map((m) => m[1])
+}
+const { hostCallsOf } = await core('extensions.ts')
+const calls = [
+  ...new Set([
+    ...[...source.matchAll(/\bhost\??\.(\w+)/g)].map((m) => m[1]),
+    ...(hostCallsOf ? hostCallsOf(source) : []),
+    ...sourceFiles('src').flatMap((file) => typedHostCalls(readFileSync(file, 'utf8'))).filter((call) => call in HOST_USES),
+  ]),
+]
 const closed = calls.filter((call) => !(call in HOST_USES) && !FREE_HOST_CALLS.includes(call))
 if (closed.length) fail(`main.mjs calls host.${closed.join(', host.')}, which community extensions can't use`)
 const needed = [...usesOf(extension), ...nodeUsesOf(source), ...calls.map((call) => HOST_USES[call]).filter(Boolean)]
