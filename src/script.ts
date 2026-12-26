@@ -68,33 +68,37 @@ export function parseScript(reply: string, fallbackTitle: string): Script {
   return { title: title.slice(0, 120), lines }
 }
 
-// What a voice reads: Markdown marks and links taken out, spaces closed up.
+// What a voice reads: Markdown marks and links taken out, spaces closed up. A # or _ inside a word (C#, max_tokens) stays.
 export function spoken(text: string): string {
   return text
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/https?:\/\/\S+/g, '')
-    .replace(/[*_`#>]+/g, '')
+    .replace(/^\s*(?:#{1,6}\s+|>\s*)+/gm, '')
+    .replace(/[*`]+/g, '')
+    .replace(/(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
-/** A line cut into pieces a voice model reads well (under about max characters), at sentence ends where it can. */
+/**
+ * A line cut into pieces a voice model reads well (at most max characters): at sentence ends where it can, else between
+ * words. Only a word longer than that is cut itself.
+ */
 export function pieces(text: string, max = 360): string[] {
-  if (text.length <= max) return [text]
-  const sentences = text.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) ?? [text]
   const out: string[] = []
   let current = ''
-  for (const sentence of sentences) {
-    if (current && current.length + sentence.length > max) {
-      out.push(current.trim())
-      current = ''
-    }
-    if (sentence.length > max) {
-      for (let at = 0; at < sentence.length; at += max) out.push(sentence.slice(at, at + max).trim())
-    } else current += sentence
+  const add = (part: string) => {
+    const joined = current ? `${current} ${part}` : part
+    if (joined.length <= max) return void (current = joined)
+    if (current) out.push(current)
+    current = part
   }
-  if (current.trim()) out.push(current.trim())
-  return out.filter(Boolean)
+  for (const sentence of text.split(/(?<=[.!?]["')\]]*)\s+/)) {
+    if (sentence.length <= max) add(sentence)
+    else for (const word of sentence.split(/\s+/)) for (let at = 0; at < word.length; at += max) add(word.slice(at, at + max))
+  }
+  if (current) out.push(current)
+  return out
 }
 
 export const transcript = (script: Script) => script.lines.map((l) => `**${HOSTS[l.host]}:** ${l.text}`).join('\n\n')
