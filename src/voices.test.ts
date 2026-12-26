@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ExtensionHost, ExtensionProcess } from '@kothar/extension-api'
 import { until } from '@kothar/core/test-wait'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { createVoices, VoiceUnavailable, type VoiceProgress } from './voices.ts'
+import { clearLeftScripts, createVoices, VoiceUnavailable, type VoiceProgress } from './voices.ts'
 
 let dir: string
 beforeEach(() => void (dir = mkdtempSync(join(tmpdir(), 'kothar-voices-'))))
@@ -118,4 +118,39 @@ it('falls back to the Mac’s voices when npm isn’t there, by Kothar’s words
     t.started[0]!.exit(null, words)
     await expect(t.done).rejects.toThrow(VoiceUnavailable)
   }
+})
+
+const jobFiles = () => readdirSync(kokoro()).filter((name) => name.startsWith('job-'))
+
+it('leaves no copy of the script behind, whether the voice finishes, fails or is stopped', async () => {
+  pretendInstalled()
+  for (const end of ['finish', 'fail', 'stop'] as const) {
+    const t = speak()
+    await until(() => t.started.length === 1)
+    expect(jobFiles()).toHaveLength(1)
+    if (end === 'stop') t.stop()
+    else t.started[0]!.exit(end === 'finish' ? 0 : 1, 'broken')
+    await t.done.catch(() => {})
+    expect(jobFiles()).toEqual([])
+  }
+  // What an older version left goes too, and nothing else.
+  writeFileSync(kokoro('job-1766700000000.json'), '{}')
+  clearLeftScripts(dir)
+  expect(readdirSync(kokoro())).toEqual(expect.arrayContaining(['node_modules', 'worker.mjs']))
+  expect(jobFiles()).toEqual([])
+})
+
+it('says to check the connection when the voices can’t be downloaded', async () => {
+  const plain = 'Couldn’t download the voices. Check your connection, then try again.'
+  const install = speak()
+  await until(() => install.started.length === 1)
+  install.started[0]!.exit(1, 'npm error code ENOTFOUND\nnpm error network request failed\nnpm error A complete log of this run is in a file')
+  await expect(install.done).rejects.toThrow(plain)
+
+  pretendInstalled()
+  const model = speak()
+  await until(() => model.started.length === 1)
+  model.started[0]!.print({ type: 'error', message: 'fetch failed' })
+  model.started[0]!.exit(1)
+  await expect(model.done).rejects.toThrow(plain)
 })

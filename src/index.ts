@@ -11,6 +11,7 @@ import { ACTIVE, DIR, type Episode, folderOf, type PodcastSource, storeOf } from
 import { length, playerPage } from './player.ts'
 import { SCRIPT_PROMPT, transcript } from './script.ts'
 import { createStudio, type StudioOptions } from './studio.ts'
+import { clearLeftScripts } from './voices.ts'
 
 export type { Episode, PodcastSource } from './episodes.ts'
 export type PodcastRequest = { chatId: string; title: string; text: string; source?: PodcastSource }
@@ -225,6 +226,7 @@ export function createPodcastExtension(options: StudioOptions = {}): Extension {
     },
     onStart(context) {
       remember(context)
+      clearLeftScripts(context.host.storage.dir)
       context.host.provide('podcast', { make: (request: PodcastRequest) => make(context, request) } satisfies PodcastApi)
     },
     onStop: () => studio.stopAll(),

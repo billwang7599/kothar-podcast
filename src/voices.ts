@@ -86,6 +86,7 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
     const { code, stderr } = await runCommand(host, 'npm', args, { cwd: kokoroDir, timeoutMs: 20 * MINUTE, signal })
     // A command that isn't there comes back with no exit code, and Kothar's own words for it (once Node's ENOENT).
     if (code === null && /ENOENT|couldn.t find/.test(stderr)) throw new VoiceUnavailable('Natural voices need npm (part of Node.js), which isn’t installed')
+    if (code !== 0 && isOffline(stderr)) throw new Error(OFFLINE)
     if (code !== 0) throw new Error(`Couldn’t install the natural voices: ${stderr.trim().split('\n').at(-1) || `exit ${code}`}`)
     prune(join(modules, 'onnxruntime-node', 'bin'))
   }
@@ -109,8 +110,11 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
       // Node runs it: Node itself under `npm run dev`, Electron's own as Node in the app.
       const options = { cwd: kokoroDir, env: { ELECTRON_RUN_AS_NODE: '1' }, signal, onOutput: jsonLines(onMessage) }
       const { code, stderr } = await runCommand(host, process.execPath, [worker, jobFile], options)
-      if (code !== 0) throw new Error(`The natural voice failed: ${failed ?? (stderr.trim().split('\n').at(-1) || `exit ${code}`)}`)
+      if (code === 0) return
+      if (!existsSync(modelReady) && isOffline(`${failed} ${stderr}`)) throw new Error(OFFLINE)
+      throw new Error(`The natural voice failed: ${failed ?? (stderr.trim().split('\n').at(-1) || `exit ${code}`)}`)
     } finally {
+      rmSync(jobFile, { force: true })
       if (!existsSync(modelReady)) rmSync(models, { recursive: true, force: true })
     }
   }
@@ -127,6 +131,17 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
   }
 
   return { natural, mac }
+}
+
+const OFFLINE = 'Couldn’t download the voices. Check your connection, then try again.'
+// What npm, Node and the model's download say when they can't reach the internet.
+const isOffline = (error: string) => /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|fetch failed/.test(error)
+
+/** Deletes the scripts older versions, or a crash, left behind in the voices' folder. */
+export function clearLeftScripts(dir: string) {
+  const kokoroDir = join(dir, 'kokoro')
+  if (!existsSync(kokoroDir)) return
+  for (const name of readdirSync(kokoroDir)) if (/^job-\d+\.json$/.test(name)) rmSync(join(kokoroDir, name), { force: true })
 }
 
 // Calls back with each line of output that's JSON, whole however its chunks were cut.
