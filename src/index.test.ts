@@ -175,6 +175,29 @@ it('plays in the dock beside the chat: the sound, the player’s controls, and t
   expect(transcript.text).toContain(`**${HOSTS.B}:** Short answer?`)
 })
 
+it('sends an open player its sound again only when what it shows changes, not as another episode is made', async () => {
+  const t = await start()
+  const { id } = t.api().make({ chatId: t.space, title: 'Heat pumps', text: REPORT })
+  await until(() => t.episode(id).phase === 'ready')
+  await t.card(id, { name: 'play' })
+  await t.panel('podcast', 'player')
+  const sent = () => t.drawn('extension.panel').filter((m) => m.panel === 'player')
+  const cards = () => t.drawn('extension.noteView').length
+  const [players, cardsBefore] = [sent().length, cards()]
+
+  const other = t.api().make({ chatId: t.space, title: 'Solar', text: REPORT }).id
+  await until(() => t.episode(other).phase === 'ready' && sent().length > players)
+  // The cards were drawn again as it went; the player only once, with the new episode in its list.
+  expect(cards() - cardsBefore).toBeGreaterThan(1)
+  expect(sent()).toHaveLength(players + 1)
+  expect(JSON.stringify(sent().at(-1)!.view)).toContain('Solar')
+
+  // Opened again, it's drawn whole.
+  expect(nodeOf(await t.panel('podcast', 'player'), 'html')!.html).toContain('data:audio/wav;base64,')
+  await t.card(id, { name: 'delete' })
+  await until(() => nodeOf(sent().at(-1)!.view!, 'html') === undefined)
+})
+
 it('reads with the Mac’s voices when natural voices can’t be set up, and says why on the card', async () => {
   const t = await start({ natural: { unavailable: true } })
   const { id } = t.api().make({ chatId: t.space, title: 'Heat pumps', text: REPORT })

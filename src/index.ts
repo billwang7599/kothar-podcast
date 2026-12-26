@@ -4,12 +4,13 @@
 // Another extension hands it a source through the 'podcast' capability (PodcastApi.make): Research does, with a Make
 // podcast button on each report. studio.ts makes the episode, and episodes.ts keeps it with its space. A card in the
 // space's chat shows its progress, then opens the player beside the chat; a notification says when it's ready.
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import type { ChatDetail, Extension, ExtensionContext, ExtensionHost, ExtensionView } from '@kothar/extension-api'
-import { ACTIVE, DIR, type Episode, folderOf, type PodcastSource, storeOf } from './episodes.ts'
-import { length, playerPage } from './player.ts'
-import { SCRIPT_PROMPT, transcript } from './script.ts'
+import type { Extension, ExtensionContext, ExtensionHost, ExtensionView } from '@kothar/extension-api'
+import { ACTIVE, DIR, type Episode, folderOf, type PodcastSource, storeOf, voiceName } from './episodes.ts'
+import { length } from './player.ts'
+import { createPlayerPanel } from './player-panel.ts'
+import { SCRIPT_PROMPT } from './script.ts'
 import { createStudio, type StudioOptions } from './studio.ts'
 import { clearLeftScripts } from './voices.ts'
 
@@ -20,19 +21,16 @@ export type PodcastRequest = { chatId: string; title: string; text: string; sour
 export type PodcastApi = { make(request: PodcastRequest): { id: string } }
 
 const CARD = 'episode'
-const PLAYER = 'player'
 
 const HEADPHONES = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 11V8.5a5.5 5.5 0 0 1 11 0V11"/><rect x="2.5" y="9.5" width="3" height="4.5" rx="1"/><rect x="10.5" y="9.5" width="3" height="4.5" rx="1"/></svg>`
 
 export function createPodcastExtension(options: StudioOptions = {}): Extension {
-  // The episode each space's player shows.
-  const playing = new Map<string, string>()
   // The extension's settings as last given to a hook: the capability's make has no context of its own to read them from.
   let natural = true
   const remember = (context: ExtensionContext) => (natural = context.values.naturalVoices !== false)
-  const studio = createStudio(options, () => natural)
-
   const spaceOf = (h: ExtensionHost, chatId: string) => h.space(chatId)?.id ?? chatId
+  const studio = createStudio(options, () => natural, (h, spaceId) => player.refresh(h, spaceId))
+  const player = createPlayerPanel(studio, spaceOf)
 
   const make = (context: ExtensionContext, request: PodcastRequest): { id: string } => {
     const h = context.host
@@ -70,7 +68,6 @@ export function createPodcastExtension(options: StudioOptions = {}): Extension {
         return ''
     }
   }
-  const voiceName = (episode: Episode) => (episode.voice === 'mac' ? 'Mac voices' : 'Natural voices')
 
   const cardView = (episode: Episode): ExtensionView => {
     const title: ExtensionView = { type: 'text', text: episode.title }
@@ -109,50 +106,6 @@ export function createPodcastExtension(options: StudioOptions = {}): Extension {
         { type: 'row', justify: 'end', children: [{ type: 'button', label: 'Try again', action: { name: 'again' } }, remove] },
       ],
     }
-  }
-
-  const playerView = (h: ExtensionHost, spaceId: string): ExtensionView => {
-    const id = playing.get(spaceId)
-    const episode = id ? studio.read(h, spaceId, id) : undefined
-    if (!episode || episode.phase !== 'ready' || !episode.audio) {
-      const ready = studio.list(h, spaceId).filter((e) => e.phase === 'ready')
-      if (!ready.length) return { type: 'empty', title: 'No episodes yet', text: 'Open a research report and pick Make podcast.' }
-      return {
-        type: 'list',
-        label: 'Episodes',
-        items: ready.map((e) => ({ key: e.id, label: e.title, detail: length(e.seconds ?? 0), action: { name: 'open', value: e.id } })),
-      }
-    }
-    const file = join(folderOf(h, spaceId), episode.audio)
-    if (!existsSync(file)) return { type: 'empty', text: 'This episode’s sound file is missing.' }
-    const base64 = readFileSync(file).toString('base64')
-    const others = studio.list(h, spaceId).filter((e) => e.phase === 'ready' && e.id !== episode.id)
-    return {
-      type: 'stack',
-      gap: 'relaxed',
-      children: [
-        { type: 'stack', gap: 'tight', children: [{ type: 'heading', text: episode.title }, { type: 'text', text: `${length(episode.seconds ?? 0)} · ${voiceName(episode)}`, tone: 'muted', small: true }] },
-        { type: 'html', html: playerPage({ mime: episode.mime ?? 'audio/mp4', base64, title: episode.title, seconds: episode.seconds ?? 0 }), label: `Player for ${episode.title}`, height: 64, theme: true },
-        ...(episode.script ? [{ type: 'section' as const, title: 'Transcript', open: true, children: [{ type: 'markdown' as const, text: transcript(episode.script) }] }] : []),
-        ...(others.length
-          ? [
-              {
-                type: 'section' as const,
-                title: 'Other episodes',
-                open: false,
-                children: [{ type: 'list' as const, label: 'Other episodes', items: others.map((e) => ({ key: e.id, label: e.title, detail: length(e.seconds ?? 0), action: { name: 'open', value: e.id } })) }],
-              },
-            ]
-          : []),
-      ],
-    }
-  }
-
-  const play = (h: ExtensionHost, chat: ChatDetail, id: string) => {
-    const spaceId = spaceOf(h, chat.id)
-    playing.set(spaceId, id)
-    h.showPanel(chat.id, PLAYER)
-    h.refresh(chat.id)
   }
 
   // Disk the natural voices take (code and model), for Settings.
@@ -230,6 +183,7 @@ export function createPodcastExtension(options: StudioOptions = {}): Extension {
       context.host.provide('podcast', { make: (request: PodcastRequest) => make(context, request) } satisfies PodcastApi)
     },
     onStop: () => studio.stopAll(),
+    onChatRemoved: (chat) => player.chatRemoved(chat.id),
     noteViews: [
       {
         id: CARD,
@@ -246,34 +200,18 @@ export function createPodcastExtension(options: StudioOptions = {}): Extension {
           if (!episode) return
           switch (action.name) {
             case 'play':
-              return play(h, chat, key)
+              return player.play(h, chat.id, key)
             case 'stop':
               return studio.stop(h, key)
             case 'again':
               return studio.start(h, episode)
             case 'delete':
-              if (playing.get(spaceId) === key) playing.delete(spaceId)
               return studio.remove(h, spaceId, key)
           }
         },
       },
     ],
-    panels: [
-      {
-        id: PLAYER,
-        title: 'Podcast',
-        icon: 'headphones',
-        placement: 'dock',
-        // Opened from an episode's card, not a tab of its own.
-        tab: false,
-        render(chat, context) {
-          return playerView(context.host, spaceOf(context.host, chat.id))
-        },
-        onAction(action, chat, context) {
-          if (action.name === 'open' && typeof action.value === 'string') playing.set(spaceOf(context.host, chat.id), action.value)
-        },
-      },
-    ],
+    panels: [player.panel],
   }
   return extension
 }

@@ -29,6 +29,8 @@ export type Episode = {
 
 export const DIR = 'podcast'
 
+export const voiceName = (episode: Episode) => (episode.voice === 'mac' ? 'Mac voices' : 'Natural voices')
+
 export const storeOf = (h: ExtensionHost, spaceId: string): ExtensionStorage => h.chatStorage(spaceId)
 export const folderOf = (h: ExtensionHost, spaceId: string) => join(storeOf(h, spaceId).dir, DIR)
 

@@ -31,8 +31,8 @@ const unlessStopped = <T>(work: Promise<T>, signal: AbortSignal) =>
     work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop))
   })
 
-/** natural: whether the user has natural voices on. */
-export function createStudio(options: StudioOptions, natural: () => boolean) {
+/** natural: whether the user has natural voices on. refresh: draws a space's cards again. */
+export function createStudio(options: StudioOptions, natural: () => boolean, refresh: (h: ExtensionHost, spaceId: string) => void) {
   // The episodes waiting or being made, each with what stops it.
   const live = new Map<string, { episode: Episode; controller: AbortController }>()
   const episodes = episodeStore((id) => live.has(id))
@@ -45,7 +45,7 @@ export function createStudio(options: StudioOptions, natural: () => boolean) {
     const now = h.now().getTime()
     if (!force && now - lastDraw < 500) return
     lastDraw = now
-    h.refresh(spaceId)
+    refresh(h, spaceId)
   }
 
   type Run = { h: ExtensionHost; episode: Episode; signal: AbortSignal }
