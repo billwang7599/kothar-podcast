@@ -19,7 +19,7 @@ export type StudioOptions = {
   // The voices (tests give fakes); the real ones by default.
   voices?: (host: ExtensionHost, dir: string) => Voices
   // How the joined WAV is squeezed (tests leave it WAV).
-  encode?: (host: ExtensionHost, wav: string, m4a: string) => Promise<'m4a' | 'wav'>
+  encode?: (host: ExtensionHost, wav: string, m4a: string, signal: AbortSignal) => Promise<'m4a' | 'wav'>
 }
 
 // work, or a rejection as soon as signal aborts: for work that can't be stopped, whose late answer is then dropped.
@@ -115,7 +115,7 @@ export function createStudio(options: StudioOptions, natural: () => boolean) {
     )
     const wav = join(folder, `${episode.id}.wav`)
     writeFileSync(wav, writeWav(pcm))
-    const kind = await (options.encode ?? encode)(h, wav, join(folder, `${episode.id}.m4a`))
+    const kind = await (options.encode ?? encode)(h, wav, join(folder, `${episode.id}.m4a`), signal)
     if (signal.aborted) return
     if (kind === 'm4a') rmSync(wav, { force: true })
     update(run, { phase: 'ready', audio: `${episode.id}.${kind}`, mime: kind === 'm4a' ? 'audio/mp4' : 'audio/wav', seconds: seconds(pcm), progress: undefined })
