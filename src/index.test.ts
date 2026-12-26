@@ -47,7 +47,7 @@ function fakeVoice(id: Voice['id'], said: string[], options: { hold?: boolean; u
   }
 }
 
-async function start(options: { reply?: string; natural?: { hold?: boolean; unavailable?: boolean }; naturalVoices?: boolean } = {}) {
+async function start(options: { reply?: string; write?: () => Promise<string>; natural?: { hold?: boolean; unavailable?: boolean }; naturalVoices?: boolean } = {}) {
   const garage = realpathSync(mkdtempSync(join(tmpdir(), 'kothar-podcast-')))
   const env = { KOTHAR_ENGINE: 'fake', KOTHAR_GARAGE: garage, KOTHAR_WORK: join(garage, 'work'), KOTHAR_PORT: '0' }
   const said: string[] = []
@@ -80,6 +80,7 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
     },
     async complete(_machine: unknown, request: { prompt: string }) {
       prompts.push(request.prompt)
+      if (options.write) return options.write()
       return options.reply ?? '```json\n' + JSON.stringify(SCRIPT) + '\n```'
     },
   } as typeof fake
@@ -101,6 +102,10 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
 
   const api = () => host!.use<PodcastApi>('podcast')!
   const episode = (id: string) => JSON.parse(readFileSync(join(host!.chatStorage(space).dir, 'podcast', `${id}.json`), 'utf8')) as Episode
+  const save = (id: string, change: Partial<Episode>) =>
+    writeFileSync(join(host!.chatStorage(space).dir, 'podcast', `${id}.json`), JSON.stringify({ ...episode(id), ...change }))
+  // The Delete button on Podcast's page in Settings.
+  const deleteVoices = () => podcast.settingsView!.onAction!({ name: 'delete-voices' }, { host: host!, values: {} })
   const drawn = <T extends CoreMessage['type']>(type: T) => messages.filter((m): m is Extract<CoreMessage, { type: T }> => m.type === type)
   const card = async (key: string, action?: { name: string; value?: unknown }): Promise<ExtensionView> => {
     const where = { chatId: space, extension: 'podcast', noteView: 'episode', key }
@@ -123,7 +128,7 @@ async function start(options: { reply?: string; natural?: { hold?: boolean; unav
     return shown.view
   }
   const log = () => host!.read(space)
-  return { garage, space, reader: () => readerHost!, said, prompts, api, episode, card, panel, drawn, handle, log, host: () => host!, kothar }
+  return { garage, space, reader: () => readerHost!, said, prompts, api, episode, save, deleteVoices, card, panel, drawn, handle, log, host: () => host!, kothar }
 }
 
 const REPORT = '# Heat pumps\n\nIn mild climates they cut heating bills by about half.'
@@ -197,6 +202,76 @@ it('stops when asked, then Try again records it from the script it already has',
   await until(() => t.episode(id).phase === 'stopped')
   expect(button(await t.card(id), 'Try again')).toBeDefined()
   expect(t.prompts).toHaveLength(1)
+})
+
+it('stops a waiting episode at once: it offers Try again, and Delete voices works, once nothing else is being made', async () => {
+  const t = await start({ natural: { hold: true } })
+  const first = t.api().make({ chatId: t.space, title: 'First', text: REPORT }).id
+  const second = t.api().make({ chatId: t.space, title: 'Second', text: REPORT }).id
+  await until(() => t.episode(first).phase === 'speaking')
+  expect(texts(await t.card(second)).join(' ')).toContain('Waiting for the episode before it')
+  const stopped = await t.card(second, { name: 'stop' })
+  expect(texts(stopped)).toContain('Stopped')
+  expect(button(stopped, 'Try again')).toBeDefined()
+  expect(t.episode(second).phase).toBe('stopped')
+  await expect(t.deleteVoices()).rejects.toThrow('Wait for the episode being made')
+
+  await t.card(first, { name: 'stop' })
+  await t.deleteVoices()
+  // Tried again, it's made as any other.
+  await t.card(second, { name: 'again' })
+  await until(() => t.episode(second).phase === 'speaking')
+})
+
+it('stops at once while the script is written, lets the next episode go on, and drops the late answer', async () => {
+  const answers: ((reply: string) => void)[] = []
+  const t = await start({ write: () => new Promise((resolve) => answers.push(resolve)) })
+  const first = t.api().make({ chatId: t.space, title: 'First', text: REPORT }).id
+  const second = t.api().make({ chatId: t.space, title: 'Second', text: REPORT }).id
+  await until(() => answers.length === 1)
+  const stopped = await t.card(first, { name: 'stop' })
+  expect(texts(stopped)).toContain('Stopped')
+  expect(button(stopped, 'Try again')).toBeDefined()
+  // The next one starts while the first's answer is still out.
+  await until(() => answers.length === 2)
+  answers[0]!(JSON.stringify(SCRIPT))
+  answers[1]!(JSON.stringify(SCRIPT))
+  await until(() => t.episode(second).phase === 'ready')
+  expect(t.episode(first)).toMatchObject({ phase: 'stopped' })
+  expect(t.episode(first).script).toBeUndefined()
+
+  // Tried again, it asks for a script of its own.
+  await t.card(first, { name: 'again' })
+  await until(() => answers.length === 3)
+  answers[2]!(JSON.stringify(SCRIPT))
+  await until(() => t.episode(first).phase === 'ready')
+})
+
+it('keeps making episodes after the space of one being made is deleted', async () => {
+  const answers: ((reply: string) => void)[] = []
+  const t = await start({ write: () => new Promise((resolve) => answers.push(resolve)) })
+  t.handle({ type: 'chat.create', name: 'Short-lived' })
+  const gone = t.kothar.core.chats().findLast((c) => c.name === 'Short-lived')!.id
+  t.api().make({ chatId: gone, title: 'First', text: REPORT })
+  await until(() => answers.length === 1)
+  t.handle({ type: 'chat.delete', chatId: gone })
+  await until(() => !t.kothar.core.chats().some((c) => c.id === gone))
+  answers[0]!(JSON.stringify(SCRIPT))
+  const { id } = t.api().make({ chatId: t.space, title: 'Second', text: REPORT })
+  await until(() => answers.length === 2)
+  answers[1]!(JSON.stringify(SCRIPT))
+  await until(() => t.episode(id).phase === 'ready')
+})
+
+it('puts right an episode an older version left waiting for good', async () => {
+  const t = await start()
+  const { id } = t.api().make({ chatId: t.space, title: 'Heat pumps', text: REPORT })
+  await until(() => t.episode(id).phase === 'ready')
+  t.save(id, { phase: 'waiting', audio: undefined })
+  const card = await t.card(id)
+  expect(texts(card)).toContain('Stopped before it finished')
+  await t.card(id, { name: 'again' })
+  await until(() => t.episode(id).phase === 'ready' && t.episode(id).audio !== undefined)
 })
 
 it('says why when the model writes no usable script', async () => {
