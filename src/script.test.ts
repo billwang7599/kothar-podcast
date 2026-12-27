@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { join, readWav, resample, writeWav } from './audio.ts'
+import { length } from './player.ts'
 import { parseScript, pieces, scriptRequest, spoken, MAX_SOURCE_CHARS } from './script.ts'
 
 it('reads a script out of a fenced reply, keeping only real turns', () => {
@@ -12,6 +13,23 @@ it('reads a script out of a fenced reply, keeping only real turns', () => {
 
 it('takes Markdown and links out of what a voice reads', () => {
   expect(spoken('**Bold** and [a link](https://x.y) at https://a.b/c `code`')).toBe('Bold and a link at code')
+})
+
+it('keeps a # or _ that’s part of a word', () => {
+  expect(spoken('# Heading\nC# and F#, issue #12, max_tokens and _really_ __very__ (_so_) good')).toBe('Heading C# and F#, issue #12, max_tokens and really very (so) good')
+})
+
+it('cuts a sentence too long for one piece between words', () => {
+  const text = `${'electricity '.repeat(60)}ends.`
+  const cut = pieces(text, 100)
+  expect(cut.join(' ')).toBe(text)
+  for (const p of cut) expect(p.length).toBeLessThanOrEqual(100)
+  // A number's point isn't a sentence's end.
+  expect(pieces('It rose by 3.5 percent. Then it fell.', 25)).toEqual(['It rose by 3.5 percent.', 'Then it fell.'])
+})
+
+it('says a length in minutes once it rounds to one', () => {
+  expect([44.6, 59.4, 59.7, 60, 200].map(length)).toEqual(['45 s', '59 s', '1 min', '1 min', '3 min'])
 })
 
 it('cuts a long turn at sentence ends, never past the limit', () => {

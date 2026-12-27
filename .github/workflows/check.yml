@@ -1,5 +1,5 @@
-# Typechecks, builds, checks and tests the extension against Kothar's source at .kothar-ref. Weekly too, so a change in
-# Kothar's extension API shows up here even when this repo is quiet.
+# Typechecks, builds, checks and tests the extension against Kothar's source at .kothar-ref. Weekly too, against
+# Kothar's newest main, so a change in its extension API shows up here even when this repo is quiet.
 name: Check
 on:
   pull_request:
@@ -21,6 +21,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run kothar
+        env:
+          KOTHAR_REF: ${{ github.event_name == 'schedule' && 'main' || '' }}
       - run: npm run typecheck
       - run: npm run build
       - run: npm run check

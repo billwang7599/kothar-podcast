@@ -1,9 +1,9 @@
-// Fetches Kothar's source at the ref in .kothar-ref into ./kothar, with its runtime packages, for the tests, the
+// Fetches Kothar's source at the ref in .kothar-ref (or $KOTHAR_REF) into ./kothar, with its runtime packages, for the tests, the
 // typecheck and the check. Nothing from it ends up in main.mjs.
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 
-const ref = readFileSync('.kothar-ref', 'utf8').trim()
+const ref = process.env.KOTHAR_REF || readFileSync('.kothar-ref', 'utf8').trim()
 const run = (cmd, args, cwd) => execFileSync(cmd, args, { stdio: 'inherit', ...(cwd && { cwd }) })
 if (existsSync('kothar')) rmSync('kothar', { recursive: true, force: true })
 run('git', ['init', '-q', 'kothar'])

@@ -5,8 +5,9 @@
 // - mac: macOS's own `say`, with no download, which sounds flatter. Used when natural voices are off, or can't be
 //   installed (no npm, as in the packaged app on a computer without Node.js).
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { ExtensionHost } from '@kothar/extension-api'
+import { runCommand } from './commands.ts'
 import { KOKORO_WORKER_SOURCE } from './kokoro-worker-source.ts'
 import type { Host } from './script.ts'
 
@@ -62,23 +63,60 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
         writeFileSync(text, job.text)
         const voice = voices[job.host]
         const args = [...(voice ? ['-v', voice] : []), '-f', text, '-o', job.out, '--file-format=WAVE', '--data-format=LEI16@24000']
-        const { code, stderr } = await host.run('/usr/bin/say', args, { timeoutMs: 5 * MINUTE })
+        const { code, stderr } = await runCommand(host, '/usr/bin/say', args, { cwd: dirname(job.out), timeoutMs: 5 * MINUTE, signal })
         if (code !== 0) throw new Error(`The Mac's voice failed: ${stderr.trim() || `exit ${code}`}`)
         report({ phase: 'speaking', progress: (index + 1) / jobs.length })
       }
     },
   }
 
-  const installed = () => existsSync(join(kokoroDir, 'node_modules', 'kokoro-js', 'package.json'))
+  const modules = join(kokoroDir, 'node_modules')
+  const models = join(kokoroDir, 'models')
+  // Written once the model has loaded: until then, a download that was cut short may have left half a file.
+  const modelReady = join(kokoroDir, 'model-ready')
 
-  const install = async () => {
+  // npm writes .package-lock.json last, so an install that was cut short has none.
+  const installed = () => existsSync(join(modules, 'kokoro-js', 'package.json')) && existsSync(join(modules, '.package-lock.json'))
+
+  const install = async (signal: AbortSignal) => {
+    rmSync(modules, { recursive: true, force: true })
     mkdirSync(kokoroDir, { recursive: true })
     if (!existsSync(join(kokoroDir, 'package.json'))) writeFileSync(join(kokoroDir, 'package.json'), '{ "private": true }\n')
-    const result = await host.run('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', KOKORO_PACKAGE], { cwd: kokoroDir, timeoutMs: 20 * MINUTE })
-    // A command that isn't there comes back with no exit code and spawn's ENOENT.
-    if (result.code === null && /ENOENT/.test(result.stderr)) throw new VoiceUnavailable('Natural voices need npm (part of Node.js), which isn’t installed')
-    if (result.code !== 0) throw new Error(`Couldn’t install the natural voices: ${result.stderr.trim().split('\n').at(-1) || `exit ${result.code}`}`)
-    prune(join(kokoroDir, 'node_modules', 'onnxruntime-node', 'bin'))
+    const args = ['install', '--no-audit', '--no-fund', '--loglevel=error', KOKORO_PACKAGE]
+    const { code, stderr } = await runCommand(host, 'npm', args, { cwd: kokoroDir, timeoutMs: 20 * MINUTE, signal })
+    // A command that isn't there comes back with no exit code, and Kothar's own words for it (once Node's ENOENT).
+    if (code === null && /ENOENT|couldn.t find/.test(stderr)) throw new VoiceUnavailable('Natural voices need npm (part of Node.js), which isn’t installed')
+    if (code !== 0 && isOffline(stderr)) throw new Error(OFFLINE)
+    if (code !== 0) throw new Error(`Couldn’t install the natural voices: ${stderr.trim().split('\n').at(-1) || `exit ${code}`}`)
+    prune(join(modules, 'onnxruntime-node', 'bin'))
+  }
+
+  // Reads the lines aloud in the worker, a process of its own (kokoro-worker.mjs says what it prints).
+  const readAloud = async (jobs: SpeakJob[], report: (p: VoiceProgress) => void, signal: AbortSignal) => {
+    // A fresh copy beside kokoro-js, so it imports the installed packages.
+    const worker = join(kokoroDir, 'worker.mjs')
+    writeFileSync(worker, KOKORO_WORKER_SOURCE)
+    const jobFile = join(kokoroDir, `job-${host.now().getTime()}.json`)
+    const lines = jobs.map((j) => ({ text: j.text, voice: KOKORO_VOICES[j.host], out: j.out }))
+    writeFileSync(jobFile, JSON.stringify({ cacheDir: models, model: KOKORO_MODEL, dtype: KOKORO_DTYPE, lines }))
+    let failed: string | undefined
+    const onMessage = (message: { type?: string; progress?: number; index?: number; message?: string }) => {
+      if (message.type === 'download') report({ phase: 'download', progress: message.progress })
+      else if (message.type === 'ready') writeFileSync(modelReady, '')
+      else if (message.type === 'line') report({ phase: 'speaking', progress: ((message.index ?? 0) + 1) / jobs.length })
+      else if (message.type === 'error') failed = message.message
+    }
+    try {
+      // Node runs it: Node itself under `npm run dev`, Electron's own as Node in the app.
+      const options = { cwd: kokoroDir, env: { ELECTRON_RUN_AS_NODE: '1' }, signal, onOutput: jsonLines(onMessage) }
+      const { code, stderr } = await runCommand(host, process.execPath, [worker, jobFile], options)
+      if (code === 0) return
+      if (!existsSync(modelReady) && isOffline(`${failed} ${stderr}`)) throw new Error(OFFLINE)
+      throw new Error(`The natural voice failed: ${failed ?? (stderr.trim().split('\n').at(-1) || `exit ${code}`)}`)
+    } finally {
+      rmSync(jobFile, { force: true })
+      if (!existsSync(modelReady)) rmSync(models, { recursive: true, force: true })
+    }
   }
 
   const natural: Voice = {
@@ -86,50 +124,42 @@ export function createVoices(host: ExtensionHost, dir: string): Voices {
     async speak(jobs, report, signal) {
       if (!installed()) {
         report({ phase: 'install' })
-        await install()
+        await install(signal)
       }
-      if (signal.aborted) throw new Error('Stopped')
-      // A fresh copy beside kokoro-js, so it imports the installed packages.
-      const worker = join(kokoroDir, 'worker.mjs')
-      writeFileSync(worker, KOKORO_WORKER_SOURCE)
-      const jobFile = join(kokoroDir, `job-${host.now().getTime()}.json`)
-      const lines = jobs.map((j) => ({ text: j.text, voice: KOKORO_VOICES[j.host], out: j.out }))
-      writeFileSync(jobFile, JSON.stringify({ cacheDir: join(kokoroDir, 'models'), model: KOKORO_MODEL, dtype: KOKORO_DTYPE, lines }))
-      // Node runs it: Node itself under `npm run dev`, Electron's own as Node in the app.
-      const child = await host.spawn(process.execPath, [worker, jobFile], { cwd: kokoroDir, env: { ELECTRON_RUN_AS_NODE: '1' } })
-      await new Promise<void>((resolve, reject) => {
-        let failed: string | undefined
-        let buffer = ''
-        const stop = () => child.stop()
-        signal.addEventListener('abort', stop, { once: true })
-        child.onOutput((chunk) => {
-          buffer += chunk
-          let at
-          while ((at = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, at)
-            buffer = buffer.slice(at + 1)
-            let message: { type?: string; progress?: number; index?: number; message?: string }
-            try {
-              message = JSON.parse(line)
-            } catch {
-              continue
-            }
-            if (message.type === 'download') report({ phase: 'download', progress: message.progress })
-            else if (message.type === 'line') report({ phase: 'speaking', progress: ((message.index ?? 0) + 1) / jobs.length })
-            else if (message.type === 'error') failed = message.message
-          }
-        })
-        child.onExit((code, stderrTail) => {
-          signal.removeEventListener('abort', stop)
-          if (signal.aborted) reject(new Error('Stopped'))
-          else if (code === 0) resolve()
-          else reject(new Error(`The natural voice failed: ${failed ?? (stderrTail.trim().split('\n').at(-1) || `exit ${code}`)}`))
-        })
-      })
+      await readAloud(jobs, report, signal)
     },
   }
 
   return { natural, mac }
+}
+
+const OFFLINE = 'Couldn’t download the voices. Check your connection, then try again.'
+// What npm, Node and the model's download say when they can't reach the internet.
+const isOffline = (error: string) => /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|fetch failed/.test(error)
+
+/** Deletes the scripts older versions, or a crash, left behind in the voices' folder. */
+export function clearLeftScripts(dir: string) {
+  const kokoroDir = join(dir, 'kokoro')
+  if (!existsSync(kokoroDir)) return
+  for (const name of readdirSync(kokoroDir)) if (/^job-\d+\.json$/.test(name)) rmSync(join(kokoroDir, name), { force: true })
+}
+
+// Calls back with each line of output that's JSON, whole however its chunks were cut.
+function jsonLines(onMessage: (message: object) => void) {
+  let buffer = ''
+  return (chunk: string) => {
+    const lines = (buffer + chunk).split('\n')
+    buffer = lines.pop()!
+    for (const line of lines) {
+      let message: unknown
+      try {
+        message = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (message && typeof message === 'object') onMessage(message)
+    }
+  }
 }
 
 /**
@@ -149,8 +179,8 @@ export function prune(bin: string, platform: string = process.platform, arch: st
 }
 
 /** The episode squeezed from WAV to AAC (.m4a) with macOS's afconvert, about a tenth the size; elsewhere it stays WAV. */
-export async function encode(host: ExtensionHost, wav: string, m4a: string): Promise<'m4a' | 'wav'> {
+export async function encode(host: ExtensionHost, wav: string, m4a: string, signal: AbortSignal): Promise<'m4a' | 'wav'> {
   if (process.platform !== 'darwin') return 'wav'
-  const { code } = await host.run('/usr/bin/afconvert', ['-f', 'm4af', '-d', 'aac', '-b', '64000', wav, m4a], { timeoutMs: 5 * MINUTE })
+  const { code } = await runCommand(host, '/usr/bin/afconvert', ['-f', 'm4af', '-d', 'aac', '-b', '64000', wav, m4a], { cwd: dirname(wav), timeoutMs: 5 * MINUTE, signal })
   return code === 0 && existsSync(m4a) ? 'm4a' : 'wav'
 }

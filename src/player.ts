@@ -83,5 +83,6 @@ export function clock(seconds: number): string {
 
 /** "8 min", or "45 s" for a short one. */
 export function length(seconds: number): string {
-  return seconds < 60 ? `${Math.round(seconds)} s` : `${Math.round(seconds / 60)} min`
+  const whole = Math.round(seconds)
+  return whole < 60 ? `${whole} s` : `${Math.round(whole / 60)} min`
 }
