@@ -6,13 +6,20 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ExtensionHost, ExtensionPanel, ExtensionView } from '@kothar/extension-api'
-import { type Episode, type episodeStore, folderOf, voiceName } from './episodes.ts'
+import { ACTIVE, type Episode, type episodeStore, folderOf, voiceName } from './episodes.ts'
 import { length, playerPage } from './player.ts'
 import { transcript } from './script.ts'
 
 const PLAYER = 'player'
 
-export function createPlayerPanel(episodes: Pick<ReturnType<typeof episodeStore>, 'read' | 'list'>, spaceOf: (h: ExtensionHost, chatId: string) => string) {
+type Episodes = Pick<ReturnType<typeof episodeStore>, 'read' | 'list'> & { start(h: ExtensionHost, episode: Episode): void }
+
+const soundOf = (h: ExtensionHost, episode: Episode) => {
+  const file = episode.phase === 'ready' && episode.audio ? join(folderOf(h, episode.spaceId), episode.audio) : undefined
+  return file && existsSync(file) ? file : undefined
+}
+
+export function createPlayerPanel(episodes: Episodes, spaceOf: (h: ExtensionHost, chatId: string) => string) {
   // The episode each space's player shows.
   const playing = new Map<string, string>()
   // What each chat's player was last drawn with.
@@ -25,9 +32,37 @@ export function createPlayerPanel(episodes: Pick<ReturnType<typeof episodeStore>
   }
   const readyIn = (h: ExtensionHost, spaceId: string) => episodes.list(h, spaceId).filter((e) => e.phase === 'ready')
 
+  const othersOf = (h: ExtensionHost, spaceId: string, episode: Episode, open: boolean): ExtensionView[] => {
+    const others = readyIn(h, spaceId).filter((e) => e.id !== episode.id)
+    if (!others.length) return []
+    const items = others.map((e) => ({ key: e.id, label: e.title, detail: length(e.seconds ?? 0), action: { name: 'open', value: e.id } }))
+    return [{ type: 'section', title: 'Other episodes', open, children: [{ type: 'list', label: 'Other episodes', items }] }]
+  }
+
+  // An episode with no sound to play: its file is missing, or it's being made again.
+  const silentView = (h: ExtensionHost, spaceId: string, episode: Episode): ExtensionView => {
+    const active = ACTIVE.includes(episode.phase)
+    const why = active
+      ? 'Being made again. It plays here once it’s ready.'
+      : episode.phase === 'ready'
+        ? 'This episode’s sound file is missing.'
+        : episode.phase === 'failed'
+          ? `Didn’t finish: ${episode.error ?? 'something went wrong'}`
+          : (episode.error ?? 'Stopped')
+    return {
+      type: 'stack',
+      gap: 'relaxed',
+      children: [
+        { type: 'stack', gap: 'tight', children: [{ type: 'heading', text: episode.title }, { type: 'text', text: why, tone: episode.phase === 'failed' ? 'error' : 'muted', small: true }] },
+        ...(active ? [] : [{ type: 'row' as const, children: [{ type: 'button' as const, label: 'Make it again', variant: 'primary' as const, action: { name: 'again', value: episode.id } }] }]),
+        ...othersOf(h, spaceId, episode, true),
+      ],
+    }
+  }
+
   const playerView = (h: ExtensionHost, spaceId: string): ExtensionView => {
     const episode = playingIn(h, spaceId)
-    if (!episode || episode.phase !== 'ready' || !episode.audio) {
+    if (!episode) {
       const ready = readyIn(h, spaceId)
       if (!ready.length) return { type: 'empty', title: 'No episodes yet', text: 'Open a research report and pick Make podcast.' }
       return {
@@ -36,10 +71,9 @@ export function createPlayerPanel(episodes: Pick<ReturnType<typeof episodeStore>
         items: ready.map((e) => ({ key: e.id, label: e.title, detail: length(e.seconds ?? 0), action: { name: 'open', value: e.id } })),
       }
     }
-    const file = join(folderOf(h, spaceId), episode.audio)
-    if (!existsSync(file)) return { type: 'empty', text: 'This episode’s sound file is missing.' }
+    const file = soundOf(h, episode)
+    if (!file) return silentView(h, spaceId, episode)
     const base64 = readFileSync(file).toString('base64')
-    const others = readyIn(h, spaceId).filter((e) => e.id !== episode.id)
     return {
       type: 'stack',
       gap: 'relaxed',
@@ -47,23 +81,18 @@ export function createPlayerPanel(episodes: Pick<ReturnType<typeof episodeStore>
         { type: 'stack', gap: 'tight', children: [{ type: 'heading', text: episode.title }, { type: 'text', text: `${length(episode.seconds ?? 0)} · ${voiceName(episode)}`, tone: 'muted', small: true }] },
         { type: 'html', html: playerPage({ mime: episode.mime ?? 'audio/mp4', base64, title: episode.title, seconds: episode.seconds ?? 0 }), label: `Player for ${episode.title}`, height: 64, theme: true },
         ...(episode.script ? [{ type: 'section' as const, title: 'Transcript', open: true, children: [{ type: 'markdown' as const, text: transcript(episode.script) }] }] : []),
-        ...(others.length
-          ? [
-              {
-                type: 'section' as const,
-                title: 'Other episodes',
-                open: false,
-                children: [{ type: 'list' as const, label: 'Other episodes', items: others.map((e) => ({ key: e.id, label: e.title, detail: length(e.seconds ?? 0), action: { name: 'open', value: e.id } })) }],
-              },
-            ]
-          : []),
+        ...othersOf(h, spaceId, episode, false),
       ],
     }
   }
 
   // Everything playerView draws, but for the sound and script, which never change once an episode is ready.
-  const contentOf = (h: ExtensionHost, spaceId: string) =>
-    JSON.stringify([playingIn(h, spaceId)?.id, readyIn(h, spaceId).map((e) => [e.id, e.title, e.audio, e.seconds])])
+  const contentOf = (h: ExtensionHost, spaceId: string) => {
+    const episode = playingIn(h, spaceId)
+    // Without sound it's only a few words, which follow how making it again goes.
+    const silent = episode && !soundOf(h, episode) && [ACTIVE.includes(episode.phase) || episode.phase, episode.error]
+    return JSON.stringify([episode?.id, silent, readyIn(h, spaceId).map((e) => [e.id, e.title, e.audio, e.seconds])])
+  }
 
   const panel: ExtensionPanel = {
     id: PLAYER,
@@ -81,7 +110,14 @@ export function createPlayerPanel(episodes: Pick<ReturnType<typeof episodeStore>
       return playerView(host, spaceId)
     },
     onAction(action, chat, { host }) {
-      if (action.name === 'open' && typeof action.value === 'string') playing.set(spaceOf(host, chat.id), action.value)
+      if (typeof action.value !== 'string') return
+      const spaceId = spaceOf(host, chat.id)
+      if (action.name === 'open') playing.set(spaceId, action.value)
+      if (action.name === 'again') {
+        const episode = episodes.read(host, spaceId, action.value)
+        // Not if the file is back, or it was pressed twice.
+        if (episode && !soundOf(host, episode) && !ACTIVE.includes(episode.phase)) episodes.start(host, episode)
+      }
     },
   }
 
