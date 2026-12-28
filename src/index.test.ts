@@ -9,7 +9,7 @@ import { SUMMARY_MODELS, type ClientMessage, type CoreMessage } from '@kothar/co
 import { sandboxingMachine } from '@kothar/core/test-machine'
 import { until } from '@kothar/core/test-wait'
 import home from './test-home.ts'
-import { button, nodeOf, nodes, texts } from './test-views.ts'
+import { button, listed, nodeOf, nodes, texts } from './test-views.ts'
 import { writeWav } from './audio.ts'
 import { createPodcastExtension, type Episode, type PodcastApi } from './index.ts'
 import { HOSTS } from './script.ts'
@@ -196,6 +196,46 @@ it('sends an open player its sound again only when what it shows changes, not as
   expect(nodeOf(await t.panel('podcast', 'player'), 'html')!.html).toContain('data:audio/wav;base64,')
   await t.card(id, { name: 'delete' })
   await until(() => nodeOf(sent().at(-1)!.view!, 'html') === undefined)
+})
+
+it('offers to make an episode again when its sound file is gone, keeping the others in reach', async () => {
+  const t = await start()
+  const { id } = t.api().make({ chatId: t.space, title: 'Heat pumps', text: REPORT })
+  const other = t.api().make({ chatId: t.space, title: 'Solar', text: REPORT }).id
+  await until(() => t.episode(id).phase === 'ready' && t.episode(other).phase === 'ready')
+  const sound = join(t.host().chatStorage(t.space).dir, 'podcast', `${id}.wav`)
+  rmSync(sound)
+  await t.card(id, { name: 'play' })
+  const gone = await t.panel('podcast', 'player')
+  expect(texts(gone)).toEqual(['Heat pumps', 'This episode’s sound file is missing.'])
+  expect(listed(gone)).toEqual(['Solar'])
+
+  // Made again from the script it has, with no second model call; the open panel plays it once it's ready.
+  const calls = t.prompts.length
+  await t.panel('podcast', 'player', button(gone, 'Make it again')!.action)
+  const last = () => t.drawn('extension.panel').filter((m) => m.panel === 'player').at(-1)!.view!
+  await until(() => t.episode(id).phase === 'ready' && existsSync(sound) && nodeOf(last(), 'html') !== undefined)
+  expect(t.prompts).toHaveLength(calls)
+
+  rmSync(sound)
+  expect(nodeOf(await t.panel('podcast', 'player', { name: 'open', value: other }), 'html')).toBeDefined()
+})
+
+it('says so in the player when making an episode again is stopped, and offers it once more', async () => {
+  const hold = { hold: false }
+  const t = await start({ natural: hold })
+  const { id } = t.api().make({ chatId: t.space, title: 'Heat pumps', text: REPORT })
+  await until(() => t.episode(id).phase === 'ready')
+  rmSync(join(t.host().chatStorage(t.space).dir, 'podcast', `${id}.wav`))
+  await t.card(id, { name: 'play' })
+  hold.hold = true
+  const making = await t.panel('podcast', 'player', { name: 'again', value: id })
+  expect(texts(making)).toEqual(['Heat pumps', 'Being made again. It plays here once it’s ready.'])
+  expect(button(making, 'Make it again')).toBeUndefined()
+  await t.card(id, { name: 'stop' })
+  const stopped = await t.panel('podcast', 'player')
+  expect(texts(stopped)).toEqual(['Heat pumps', 'Stopped'])
+  expect(button(stopped, 'Make it again')).toBeDefined()
 })
 
 it('reads with the Mac’s voices when natural voices can’t be set up, and says why on the card', async () => {
